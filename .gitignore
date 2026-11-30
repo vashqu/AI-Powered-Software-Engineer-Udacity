@@ -36,3 +36,6 @@ instance/
 
 # Personal learning notes (kept local, not pushed to GitHub)
 LEARNING_NOTES.md
+
+# Node dependencies (reinstall with npm install)
+node_modules/

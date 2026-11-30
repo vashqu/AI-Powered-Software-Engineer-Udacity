@@ -1,0 +1,13 @@
+{
+  "name": "fraud-architecture-report-build",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "marked": "^18.3.0",
+    "mermaid": "^12.4.0",
+    "playwright-core": "^1.65.1"
+  }
+}
