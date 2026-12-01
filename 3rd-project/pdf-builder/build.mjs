@@ -42,9 +42,10 @@ const css = `
   @page { size: A4; margin: 17mm 15mm 18mm 15mm; }
   * { box-sizing: border-box; }
   body { font: 9.6pt/1.45 "Helvetica Neue", Helvetica, Arial, sans-serif; color: #1c2430; margin: 0; }
-  h1, h2, h3 { color: #0b2f55; line-height: 1.25; break-after: avoid; }
+  h1, h2, h3, h4 { color: #0b2f55; line-height: 1.25; break-after: avoid; }
   h2 { font-size: 16pt; border-bottom: 2px solid #0b2f55; padding-bottom: 4px; margin: 18px 0 10px; }
   h3 { font-size: 11.5pt; margin: 14px 0 6px; }
+  h4 { font-size: 10pt; margin: 11px 0 5px; }
   p, ul, ol { margin: 6px 0; }
   li { margin: 2px 0; }
   table { width: 100%; border-collapse: collapse; margin: 8px 0 10px; font-size: 8.4pt; line-height: 1.35; }
@@ -64,6 +65,7 @@ const css = `
   @page wide { size: A4 landscape; }
   .landscape { page: wide; }
   .pagebreak { break-after: page; }
+  .keep { break-inside: avoid; }
   .cover { padding-top: 8mm; }
   .cover h1 { font-size: 26pt; margin: 0 0 12px; }
   .cover .sub { font-size: 14pt; color: #34506f; margin: 0 0 14px; }

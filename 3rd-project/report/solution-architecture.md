@@ -44,18 +44,18 @@ flowchart LR
 
 ### 2.1 Microservices
 
-Services are separated where their **scaling needs, failure tolerance or data ownership** differ. Event names are defined in Section 3.
+Services are separated where their **scaling needs, failure tolerance or data ownership** differ, so each is deployed and scaled on its own signal (Section 8.1). Event names are defined in Section 3.
 
-| Service and function | Trigger | Inputs | Outputs |
-|---|---|---|---|
-| **Ingestion:** validate and accept transactions | `POST /v1/transactions` request | Transaction, idempotency key | `transactions.received`; 202 or error response |
-| **Fraud Scoring:** build features, run the model, classify | Event `transactions.received` | Transaction, recent account behaviour, model, thresholds | `transactions.scored` |
-| **Alert:** raise alerts and manage the analyst workflow | Event `transactions.scored`; analyst commands | Decisions, analyst actions | `alerts.raised`, `alerts.updated` |
-| **Reporting:** build views for dashboards | Events `transactions.scored`, `alerts.*` | Domain events | Reports through a query API |
-| **Analyst BFF:** serve the web app | UI request; events `alerts.*` | Analyst identity, service responses, alert events | Tailored responses, live alert stream |
-| **Audit and Replay:** capture, verify and replay | Audited events; `replay.requested`; 5-minute completeness check | Events, source system totals | Immutable archive, gap alerts, replay results, `replay.completed` |
+| Service and function | Trigger | Inputs | Outputs | Scales on |
+|---|---|---|---|---|
+| **Ingestion:** validate and accept transactions | `POST /v1/transactions` request | Transaction, idempotency key | <code>transactions.<wbr>received;</code> 202 or error response | Request rate, CPU |
+| **Fraud Scoring:** build features, run the model, classify | Event <code>transactions.<wbr>received</code> | Transaction, recent account behaviour, model, thresholds | `transactions.scored` | Consumer lag, CPU; up to 48 replicas |
+| **Alert:** raise alerts and manage the analyst workflow | Event `transactions.scored`; analyst commands | Decisions, analyst actions | `alerts.raised`, `alerts.updated` | Backlog, API load |
+| **Reporting:** build views for dashboards | Events `transactions.scored`, `alerts.*`, `replay.completed` | Domain events | Reports through a query API | Backlog, API load |
+| **Analyst BFF:** serve the web app | UI request; events `alerts.*` | Analyst identity, service responses, alert events | Tailored responses, live alert stream | Open SSE connections, CPU |
+| **Audit and Replay:** capture, verify and replay | Audited events; `replay.requested`; scheduled checks | Events, source system totals | Immutable archive, gap alerts, replay results, `replay.completed` | Connector tasks and workers; replay jobs |
 
-**Ingestion** publishes with `acks=all` and replies `202 Accepted` only after Kafka confirms. If Kafka is unavailable it returns `503`, and the caller must retry. It rejects invalid requests and raw card numbers. Redis detects most repeated submissions; the key is saved only after publishing, which risks a duplicate but not a loss.
+**Ingestion** publishes with `acks=all` and replies `202 Accepted` only after Kafka confirms. If Kafka is unavailable it returns `503`, and the caller must retry. It rejects invalid requests and raw card numbers. The source system assigns each transaction ID and keeps it unchanged on retries. Redis detects most repeated submissions; the key is saved only after publishing, which risks a duplicate but not a loss.
 
 **Fraud Scoring** keeps rolling features per account in Redis, such as the number and value of payments in the last hour and day. Updates are atomic and use the transaction ID, so repeats are not counted twice. The model (gradient-boosted trees) runs inside the service. A score of 0.90 or higher is `FRAUDULENT` and raises an alert, 0.60 to 0.90 is `SUSPICIOUS`, and lower is `LEGITIMATE`. These thresholds are examples. Each decision stores its features, model version, threshold version and reasons. If Redis is unavailable, scoring continues and marks the decision as degraded. If it cannot score at all, events wait in Kafka.
 
@@ -138,8 +138,10 @@ Money is an integer in the smallest currency unit. Trace context travels in mess
 
 - Topics use three copies across three availability zones (AZs), require two in-sync copies and use `acks=all`.
 - Transaction events are keyed by account token, preserving each account's order within a topic.
-- Delivery is **at least once**. Consumers commit progress only after their output is safely stored, and handle duplicates using stable transaction or alert IDs and versions. If a transaction is scored twice, operational views keep the first decision and the archive keeps both.
-- Temporary errors are retried. Records that cannot be processed go to a **dead-letter topic**, page an engineer and are resubmitted after a fix.
+- Each independently consuming service has its own **consumer group**; each BFF replica uses a separate one so that it receives every alert event.
+- Delivery is **at least once**. Consumers do not auto-commit; they **commit offsets only after** their output is durably confirmed.
+- **Idempotent handling** uses stable transaction, alert, event and job IDs and alert versions, giving an **effectively-once** operational result, not exactly-once delivery (Section 8.4). If a transaction is scored twice, reports keep the first decision and the archive keeps both.
+- Temporary errors are retried without committing. Records that cannot be processed go to a **dead-letter topic**; the offset is committed only after that write is confirmed. An engineer is paged, and records are resubmitted after a fix.
 - Kafka retains events for 7 days for recovery. It is not the long-term record.
 
 ### 3.5 Where the design is not event-driven
@@ -233,20 +235,21 @@ SSE fits better than WebSockets because live data flows mainly one way; commands
 
 ## 6. Technology Stack
 
-| Need | Choice | Justification and trade-off |
-|---|---|---|
-| Compute | Kubernetes on Amazon EKS | Portable and scalable, but needs platform skills |
-| Messaging | Apache Kafka on Amazon MSK; Apicurio schema registry | Durable, partitioned and replayable. A simple queue is easier but less suited to many consumers and replay |
-| Backend services | Java 21 and Spring Boot | Mature Kafka and telemetry support |
-| ML model | XGBoost inside Fraud Scoring | Fast and explainable on tabular data. No network call, but model and service deploy together |
-| Online features | Redis on Amazon ElastiCache | Millisecond reads; replicated data can still lose recent writes |
-| Alerts | Amazon Aurora PostgreSQL and Debezium | Transactions and a reliable outbox; the relay must be monitored |
-| Reporting | ClickHouse | Fast aggregation without loading the alert database; another store to run |
-| Archive | Kafka Connect and S3 Object Lock | Durable, immutable and low cost; mistakes cannot be deleted early |
-| Frontend and BFF | React, TypeScript, Node.js | One language and good support for many live connections |
-| Scaling | KEDA, Kubernetes autoscaler, Karpenter | Scales pods on backlog or load and adds nodes when needed |
-| Service security | Istio ambient mesh | Mutual TLS without a proxy beside each service; adds operational complexity |
-| Observability | OpenTelemetry, Prometheus, Loki, Tempo, Grafana | Open standards; the team must operate them or use managed versions |
+| Need | Choice | Justification and trade-off | Scaling approach |
+|---|---|---|---|
+| Compute | Kubernetes on Amazon EKS | Portable and scalable, but needs platform skills | Each service is a separate deployment; node pools grow and shrink |
+| Messaging | Apache Kafka on Amazon MSK; Apicurio schema registry | Durable, partitioned and replayable. A simple queue is easier but less suited to many consumers and replay | Partitions for parallelism; more or larger brokers and more storage. Registry replicas with client caching |
+| Backend services | Java 21 and Spring Boot | Mature Kafka and telemetry support | Replicas keep no durable local state; consumer threads share partitions |
+| ML model | XGBoost inside Fraud Scoring | Fast and explainable on tabular data. No network call, but model and service deploy together | Inference grows with Scoring replicas; separate model tier if needs diverge. Training runs offline on separate compute |
+| Online features | Redis on Amazon ElastiCache | Millisecond reads; replicated data can still lose recent writes | Cluster shards for writes and memory; replicas for failover |
+| Alerts | Amazon Aurora PostgreSQL and Debezium | Transactions and a reliable outbox; the relay must be monitored | Larger writer instance; read replicas for suitable reads. One writer and one Debezium task limit the write path |
+| Reporting | ClickHouse | Fast aggregation without loading the alert database; another store to run | Pre-aggregated tables, then read replicas, then shards |
+| Archive | Kafka Connect and S3 Object Lock | Durable, immutable and low cost; mistakes cannot be deleted early | More workers and tasks, up to the partition count; S3 grows on demand |
+| Audit queries | Amazon Athena over the S3 archive | No query servers to run; cost grows with data scanned | Serverless, within quotas; partitioned data and query limits |
+| Frontend and BFF | React, TypeScript, Node.js | One language and good support for many live connections | CDN for static files; BFF replicas for connections |
+| Scaling | KEDA, Kubernetes Horizontal Pod Autoscaler (HPA), Karpenter | Matches capacity to demand; poor tuning causes churn and rebalances | HPA scales pods on CPU; KEDA feeds it lag and other metrics; Karpenter adds and removes nodes |
+| Service security | Istio ambient mesh | Mutual TLS without a proxy beside each service; adds operational complexity | Node proxies grow with nodes; any waypoint proxies scale as replicas |
+| Observability | OpenTelemetry, Prometheus, Loki, Tempo, Grafana | Open standards; the team must operate them or use managed versions | Collector replicas, trace sampling, sharded or managed backends |
 
 ## 7. Mesh, BFF, Caching and Event Patterns
 
@@ -278,23 +281,49 @@ The mesh does not secure or trace Kafka. Kafka uses its own TLS and permissions,
 ```mermaid
 %% caption: Figure 7. Elastic scaling
 flowchart LR
-    SIG["Backlog, requests,<br/>CPU, schedules"] --> AS["KEDA and Kubernetes<br/>autoscaler"]
+    SIG["Backlog, requests,<br/>CPU, schedules"] --> AS["KEDA and<br/>HPA"]
     AS --> POD["Service replicas"]
     POD -->|"no room"| KAR["Karpenter adds nodes"]
     KAR --> POD
 ```
 
-| Component | How it scales | Planned replicas |
-|---|---|---|
-| Ingestion | Request rate and CPU | 3 to 12 |
-| Fraud Scoring | Kafka backlog and CPU, up to the partition count | 6 to 48 |
-| Alert and Reporting | Backlog and request rate | 3 to 6 each |
-| BFF | Open connections and CPU | 3 to 8 |
-| Audit capture | More connector tasks and workers | 3 workers or more |
+Capacity scales in three areas: microservices, analytic workloads and event messaging.
 
-- **Analytic workloads:** scoring scales with its replicas. Dashboards use pre-aggregated ClickHouse tables, then read replicas and shards. Training, replay and large audit queries run on separate compute; archive queries use Amazon Athena.
-- **Event messaging:** transaction topics have 48 partitions. At 10 ms per event in sequence, they allow about 4,800 events per second. Monitor busy partitions; add or enlarge brokers and storage for growth. Adding partitions changes account routing, so plan for it early.
-- **Cost:** scale out quickly and in slowly, while keeping a warm minimum. Pods and nodes shrink after peaks. Brokers, databases and Redis are less elastic and remain a fixed cost.
+#### Individual microservices
+
+HPA scales on CPU, and KEDA supplies it with Kafka lag, request and connection metrics. Each deployment has one autoscaling policy; with several signals, the one needing most replicas wins. Karpenter adds nodes when pods cannot be scheduled.
+
+| Service | Scaling signal and method | Planned replicas | Limit or caution |
+|---|---|---|---|
+| Ingestion | Request rate and CPU | 3 to 12 | Kafka must be able to accept the writes |
+| Fraud Scoring | Consumer lag and CPU | 6 to 48 | Useful parallelism stops at 48 partitions; Redis must keep up |
+| Alert | Event backlog and API load | 3 to 6 | More pods do not scale the Aurora writer or Debezium |
+| Reporting | Event backlog and query load | 3 to 6 | ClickHouse insert and query capacity |
+| Analyst BFF | Open SSE connections and CPU | 3 to 8 | Each replica reads all alerts; clients reconnect after scale-in |
+| Audit and Replay | Capture: connector tasks and workers. Replay: workers per approved job | Capture 3 or more; replay on demand | Tasks stop helping beyond partition count; replay is rate limited |
+
+**Cost and speed.** Scale out quickly, but scale in slowly with cooldown periods and warm minimums. This absorbs bursts without paying for peak pods and nodes continuously, and limits rebalances. New pods and nodes take time to start, so raise minimums before known peaks. Brokers, databases and Redis are stateful, scale less quickly and remain largely a fixed cost.
+
+<div class="keep">
+
+#### Analytic workloads
+
+Live detection and heavy analysis do not share compute.
+
+| Workload | How it scales | Protection for live detection |
+|---|---|---|
+| Real-time inference: XGBoost in process | With Fraud Scoring replicas; move to a separate model-serving tier if model compute diverges from feature and service needs | Warm minimum on regular capacity; no network call in the current design |
+| Dashboards and reports: ClickHouse | Pre-aggregated tables, then read replicas for queries and horizontal shards for data and writes | Separate from the alert database; dashboard refresh can be slowed |
+| Model training and compliance replay | Elastic jobs on EKS Spot node pools; interrupted jobs are restarted | Separate nodes, credentials and resource limits; rate-limited reads |
+| Ad-hoc and audit queries: Amazon Athena | Serverless queries over S3 Object Lock, within service quotas | Reads the archive, not live stores; separate workgroups and scan limits |
+
+</div>
+
+#### Event messaging
+
+- **Partitions:** transaction topics have 48, keyed by `account_token`. If each processes one event at a time in 10 ms, all in parallel, the limit is about 4,800 events per second, above the 1,000 TPS peak and 2,000 TPS headroom test. This assumes even keys and one consumer thread per partition, so 6 replicas need 8 each, with enough CPU and Redis capacity. It must be load tested.
+- **Brokers:** add or enlarge MSK brokers, and expand storage or use tiered storage for older data. Move partition replicas onto new brokers and balance leaders across brokers and AZs; throttle this work and avoid peaks.
+- **Limits:** monitor partition skew and hot accounts. More replicas or brokers cannot split one account's ordered stream. Plan partition counts early: adding partitions changes key-to-partition mapping, so per-account order can break during the change. It needs a controlled migration, such as draining the old topic before switching to a new one.
 
 ### 8.2 Deployment
 
@@ -324,6 +353,7 @@ Replicas and multiple zones remove most single-machine failures. These risks rem
 | Primary region | Warm standby with replicated data | Recent data may be missing. Reconcile and resend |
 | Redis features | Replicas and failover | Recent updates may be lost. Rebuild the last 24 hours from Kafka or the archive |
 | Alert database | Multi-zone failover and backups | Reprocess uncommitted events. For corruption, restore, then reapply archived events |
+| Consumer instance | Other replicas, rebalancing, warm minimum | Its partitions pause until reassigned. Uncommitted events are delivered again (Section 8.4) |
 | Debezium task (one active) | Automatic restart and lag alert | Alerts are delayed. Outbox records are kept and can be republished |
 | ClickHouse | Replicas | Rebuild reports from Kafka or the archive |
 | Schema registry | Replicas, client caching, backups | Restore the same schemas and IDs |
@@ -335,13 +365,59 @@ Replicas and multiple zones remove most single-machine failures. These risks rem
 
 **Targets to test:** recover from an AZ failure within 5 minutes with no loss of confirmed Kafka transactions; recover from a regional failure within 30 minutes, with up to 5 minutes of replicated data initially missing and then recovered from source systems. A failed pod or zone must leave enough capacity for peak load.
 
+### 8.4 Scaled-out event consumption and delivery semantics
+
+**Sharing partitions.** Within one consumer group, each partition is assigned to **at most one active consumer** at a time, and one consumer may own several. Here a consumer is a consumer thread, so one replica can run several. For Fraud Scoring, up to 48 consumers can work in parallel while each account's events stay in order. Any beyond 48 sit idle, adding standby capacity but no throughput. Fraud Scoring, Alert, Reporting, and Audit and Replay use **separate groups** with their own offsets: each receives the full stream of its subscribed topics without competing with the others. BFF replicas do not share a group, because each needs every alert.
+
+**Rebalancing.** When consumers join (scale-out), leave (scale-in) or fail, Kafka runs a **consumer group rebalance**. An older *eager* rebalance revokes every partition and pauses the whole group. This design uses **cooperative (incremental) rebalancing** (`CooperativeStickyAssignor`): only partitions that must move are revoked, then reassigned in a follow-up round. Consumers keep processing the others. Moved partitions still pause briefly, raising lag and latency.
+
+```mermaid
+%% height: 250
+%% caption: Figure 9. Cooperative rebalance when Fraud Scoring scales from two to three consumers (illustrative)
+flowchart LR
+    subgraph BEFORE["Before"]
+        A1["Consumer A<br/>partitions 0-23"]
+        B1["Consumer B<br/>partitions 24-47"]
+    end
+    subgraph AFTER["After"]
+        A2["Consumer A<br/>keeps 0-15"]
+        C2["Consumer C (new)<br/>gets 16-23<br/>and 40-47"]
+        B2["Consumer B<br/>keeps 24-39"]
+    end
+    A1 -->|"keeps"| A2
+    A1 -->|"moves 16-23"| C2
+    B1 -->|"moves 40-47"| C2
+    B1 -->|"keeps"| B2
+```
+
+- **Planned removal:** on shutdown or revocation, the consumer stops taking new records on affected partitions, finishes or abandons work in progress within a time limit, commits only completed offsets and releases them.
+- **Crash or stall:** Kafka detects missed heartbeats after the session timeout (initial target: 10 s), or a stalled consumer after the maximum poll interval. The new owner resumes at the last committed offset. Affected events may miss the 500 ms objective.
+- **Late work:** Kafka rejects offset commits from a removed member, but cannot undo its external writes or stop output already being sent. Idempotent handling must cover these too.
+
+**Offset commits.** An offset marks a group's position in one partition; the committed value is the next record to read. Auto-commit is off. Committing **before** processing risks **skipping an event**: after a crash, the group resumes beyond unfinished work. Committing **after** durable output avoids that skip while Kafka still retains the record, but a crash or rebalance between output and commit causes **redelivery**. A consumer commits only up to the last record with all earlier ones complete. Duplicate effects are prevented by the writes, not by commit timing.
+
+| Consumer | Commits only after | Why redelivery is safe |
+|---|---|---|
+| Fraud Scoring | Kafka confirms `transactions.scored` with `acks=all` (Redis alone is not the durable output) | An atomic Redis update guarded by `transaction_id` counts it once in rolling features, while that state survives |
+| Alert | The database transaction with alert and outbox commits, or no alert is needed | A unique `transaction_id` allows one alert and creates its outbox record only once. Version checks guard later changes |
+| Reporting | ClickHouse durably confirms the insert | Views deduplicate by ID, keeping the first decision and latest alert version. Pre-aggregates are rebuilt from these views, because simple insert-time totals would double count |
+| Audit capture | S3 confirms the upload; Kafka Connect commits only flushed offsets | The archive keeps every scoring decision; counts and replay use event and transaction IDs to identify repeats |
+| Replay worker | The job result is stored and `replay.completed` is confirmed; polling continues while the job runs | The job ID identifies repeats; replay cannot change live data |
+| Analyst BFF | No durable output; each replica reads new events and reloads state from the Alert Service | The app keeps the highest version of each alert |
+
+**Relation to exactly-once delivery.** Kafka's **idempotent producer** stops its own send retries creating duplicate log records, but not a resubmitted request or reprocessed input. Native **exactly-once semantics (EOS)** for a Kafka-to-Kafka step, such as Fraud Scoring's input and output, adds a **transactional producer** and **transaction coordinator** to commit output and input offsets together, with downstream consumers using `read_committed`. That transaction does not include Redis, Aurora, ClickHouse or S3. Each external write needs tight coupling, such as offsets stored atomically with data, a sink that provides its own exactly-once protocol, or a distributed two-phase commit that not all these stores support. This adds latency, coordinator overhead and operational complexity.
+
+The design therefore uses **at-least-once delivery plus idempotent processing** for an **effectively-once** result: an event may be delivered and processed again, but the guarded writes above prevent duplicate operational effects without distributed transactions. Ingestion's idempotency key catches most repeated requests; it is best-effort, so downstream ID checks remain essential. The same applies to repeats from the Debezium relay.
+
+This has limits. The archive and processing counters can show repeats. A second score may differ because account features have moved on. Reports keep the first decision, but if only the later one crosses the alert threshold, Alert still raises one alert for review. Lost Redis updates need rebuilding. The result also depends on keeping IDs and database constraints for as long as events can be resent.
+
 ## 9. Observability
 
 ### 9.1 Collection
 
 ```mermaid
 %% height: 400
-%% caption: Figure 9. Telemetry collection and alerting
+%% caption: Figure 10. Telemetry collection and alerting
 flowchart LR
     APP["Services and<br/>infrastructure"] --> OT["OpenTelemetry<br/>Collectors"]
     OT -->|"metrics"| P["Prometheus"]
@@ -362,7 +438,7 @@ New services use the same OpenTelemetry libraries, field names and dashboard tem
 ### 9.2 Correlation
 
 ```mermaid
-%% caption: Figure 10. Trace context across the transaction path
+%% caption: Figure 11. Trace context across the transaction path
 flowchart LR
     I["Ingestion"] -->|"header"| S["Scoring"]
     S -->|"header"| A["Alert"]
@@ -372,27 +448,61 @@ flowchart LR
 
 Arrows show how trace context travels: in Kafka message headers, and through an outbox field. Logs and spans share a `trace_id`. Logs, spans and events also carry `transaction_id`, which still works if a trace was not sampled. Metric examples (*exemplars*) link a slow latency measurement to its trace. Service and model versions link problems to releases.
 
-### 9.3 Three key metrics
+### 9.3 Key metrics
 
-| Metric | What to instrument | Why it matters | Alert when |
+Three headline metrics show whether detection is **fast, keeping up and available**. They share one dashboard. Alert thresholds here and targets in Section 9.4 are initial values to test.
+
+| Key metric | How it is measured | Why it matters | Alert when |
 |---|---|---|---|
-| **Detection latency** | Time from `accepted_at` to `scored_at` (histogram) | Measures real-time performance | Latency objective is being missed too fast |
-| **Unscored transactions** | Accepted IDs older than 60 s without a decision (gauge) | Finds silent failures that latency cannot show | Count stays above zero and rises for 5 minutes |
-| **Consumer lag** | Age of the oldest waiting event, per consumer | Early sign of overload or a stopped service | Above 30 s for 2 minutes |
+| **1. Latency** | Primary: **detection latency**, `accepted_at` to `scored_at`. Also ingestion time to `202`, and alert delivery from `accepted_at` to browser acknowledgement. Histograms, p50, p95 and p99 | Shows real-time responsiveness and where delay occurs | A latency SLO is using its error budget too fast |
+| **2. Transaction throughput** | Actual **processed TPS** (scoring decisions published per second) beside accepted TPS, as a share of the **1,000 TPS expected peak** and **2,000 TPS (2x) test level** | Shows utilisation, saturation and scaling headroom | Warn at 800 accepted TPS; page above 1,000, or if processing trails acceptance for 5 minutes while lag grows |
+| **3. System availability** | **Share of successful requests** or work items on each critical path (below) | Shows whether users and downstream stages are being served | An availability SLO is using its error budget too fast, or an uptime probe repeatedly fails |
 
-Reporting calculates unscored transactions each minute; the audit reconciliation independently verifies them.
+**Reading throughput.** Low TPS at quiet times is normal; processing that trails demand is not. Utilisation of 100% means 1,000 TPS, leaving 1,000 TPS of headroom only if the 2x load test passes. Live processing counts can include redeliveries, so they are checked against unique transaction IDs and unscored transactions. Backlog catch-up can make processed TPS exceed accepted TPS.
+
+**Measuring availability.** Each path is reported separately, so a healthy path cannot hide a failed one.
+
+| Critical path | Successful share |
+|---|---|
+| Ingestion | Valid, authorised submissions within rate limits that receive `202 Accepted` within 2 s |
+| Scoring | Accepted transactions with a decision within 60 s |
+| Alerting | `FRAUDULENT` transactions with `alerts.raised` published within 60 s of the decision |
+| Analyst-facing | Valid, authorised BFF API calls that succeed within 2 s; downstream errors and timeouts count as failures, expected edit conflicts do not |
+
+External probes also measure **service uptime**, including live-stream connection, so outages remain visible when traffic is low. Probes support, but do not replace, the request-based measures.
+
+**Model quality** is tracked alongside the three operational metrics, by model and threshold version. These **detection error rates** use outcomes after analyst review and confirmed fraud feedback, assumed to be supplied by the bank's fraud and dispute teams. Here, "flagged" means classified `FRAUDULENT`.
+
+| Detection error rate | Calculation |
+|---|---|
+| **False positive rate** | Legitimate transactions flagged / all legitimate transactions |
+| False negative rate | Confirmed fraud not flagged / all confirmed fraud |
+| False alert share (early signal) | Reviewed alerts found legitimate / all reviewed alerts with an outcome |
+
+Rates are reported after a set outcome window and remain estimates: unreported fraud may be counted as legitimate. The early signal is **not** the false positive rate, because reviews cover only alerts. A material change triggers a model and threshold review.
+
+**Supporting diagnostic signals** explain a change in the headline metrics and trigger action:
+
+| Signal | What it shows | Alert when |
+|---|---|---|
+| **Unscored transactions** | Accepted IDs older than 60 s without a decision; finds silent failures that latency cannot show | Count stays above zero and rises for 5 minutes |
+| **Consumer lag** | Age of the oldest waiting event, per consumer group and partition | Above 30 s for 2 minutes |
+| Rebalances, partition skew and redeliveries | Consumer churn, hot partitions and repeated work | Sustained rise above the load-tested baseline |
+
+Audit and Replay calculates unscored transactions each minute from the events it captures; its completeness check separately compares source totals with received records.
 
 ### 9.4 Service level objectives (SLOs)
 
-Measured over 30 days, excluding test traffic.
+SLOs set targets for latency and availability as defined in Section 9.3, over 30 days and excluding test traffic. Throughput is a capacity target: these SLOs must hold in load tests at 1,000 and 2,000 TPS. Model error rates get targets once baselines exist.
 
-| SLO | Instrumentation |
-|---|---|
-| 99.95% of valid, authorised transaction submissions within rate limits receive `202` within 2 s | Request count by result, with timeouts measured at the load balancer |
-| 99% of accepted submissions receive `202` in under 100 ms | Ingestion duration histogram |
-| 99% of accepted transactions are scored within 500 ms | Detection latency; unscored ones count as misses |
-| 99% of high-confidence alerts for connected analysts appear within 2 s of transaction acceptance | Browser acknowledgement timed by the BFF |
-| 99% of `GET /api/alerts` calls succeed in under 200 ms | BFF request duration and result |
+| Key metric | SLO | Instrumentation |
+|---|---|---|
+| Availability | 99.95% of ingestion submissions succeed | Request count by result, with timeouts measured at the load balancer |
+| Availability | 99.9% successful on each of the scoring, alerting and analyst-facing paths | Event completion by ID; BFF request results |
+| Latency | 99% of accepted submissions receive `202` in under 100 ms | Ingestion duration histogram |
+| Latency | 99% of accepted transactions are scored within 500 ms | Detection latency; unscored ones count as misses |
+| Latency | 99% of high-confidence alerts for connected analysts appear within 2 s of transaction acceptance | Browser acknowledgement timed by the BFF; missing ones count as misses |
+| Latency | 99% of `GET /api/alerts` calls succeed in under 200 ms | BFF request duration and result |
 
 **Compliance rule:** every accepted transaction must be scored and archived. An unexplained gap after 15 minutes is an incident; no error budget permits permanent loss.
 
@@ -404,7 +514,7 @@ SLO alerts use **burn rate**, meaning how fast the allowed failures are being us
 |---|---|---|---|
 | Microservices | Independent scaling and failure isolation | More operational complexity | Detection, case work and audit have different needs |
 | Event choreography | Handles bursts and supports replay | Delayed consistency; harder to follow | Durability and loose coupling matter most; tracing and reconciliation reduce risk |
-| At-least-once delivery | Safe retry across databases and Kafka | Duplicates | Duplicates can be controlled; lost transactions are unacceptable |
+| At-least-once delivery with idempotent handling, not native exactly-once | Safe retry across databases and Kafka, with no distributed transactions | Redelivery after crashes and rebalances; every consumer needs guarded writes, and a rescore can differ | Effectively-once operational results with less overhead (Section 8.4); lost transactions are unacceptable |
 | Detect after acceptance | Cannot stop payments | Cannot prevent the first fraudulent payment | Matches the required scope |
 | Model inside Scoring | Simple, with no extra network failure | Model and service release together | Add a model server if release or scaling needs diverge |
 | Redis features | Simple and fast | Limited handling of late events; may lose updates | Enough for simple rolling features. Consider stream processing for complex patterns |
@@ -414,7 +524,7 @@ SLO alerts use **burn rate**, meaning how fast the allowed failures are being us
 
 **Security and governance.** Encrypt data in transit and at rest, give each service only the access it needs, and require two-person approval for replay and model releases. Immutable retention can conflict with privacy rights, and token replacement reduces but does not remove card security duties. Compliance must confirm the applicable rules and retention periods.
 
-**Other risks.** Model accuracy can drift, and confirmed outcomes arrive late; monitor alert rates and reviewed outcomes. Alert surges can overwhelm analysts; prioritise and group alerts without hiding them.
+**Other risks.** Model accuracy can drift, and confirmed outcomes arrive late; monitor alert rates and detection error rates (Section 9.3). Alert surges can overwhelm analysts; prioritise and group alerts without hiding them.
 
 **Before production:** load test at 1,000 and 2,000 TPS, inject failures, rehearse recovery, verify replay, and run alongside the batch system before moving one payment channel at a time.
 
@@ -433,7 +543,7 @@ SLO alerts use **burn rate**, meaning how fast the allowed failures are being us
 
 1. **Weeks before:** forecast load, test above it, check storage and quotas, and prepare common audit queries.
 2. **Days before:** raise minimum replicas on a schedule, add nodes in advance, restrict risky changes and confirm analyst staffing.
-3. **During:** watch SLOs and backlog. Slow replay, large queries and dashboard refresh first. Protect ingestion, scoring, alerting and capture. If intake is full, return `429` or `503` so source systems retry.
+3. **During:** watch the three key metrics, SLOs and backlog. Slow replay, large queries and dashboard refresh first. Protect ingestion, scoring, alerting and capture. If intake is full, return `429` or `503` so source systems retry.
 4. **After:** reconcile the period, scale down gradually and update the forecast.
 
 **Conclusion.** Kafka decouples the stages and absorbs bursts, stateless services scale with demand, immutable storage and reconciliation support compliance, and correlated telemetry makes the system operable. The main costs are distributed-system complexity, delayed consistency and always-on data services.

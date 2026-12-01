@@ -8,23 +8,23 @@ This is a design exercise. No services are implemented, and the capacity, latenc
 
 ## What the PDF Covers
 
-The report is 13 pages and focuses on the foundations the brief asks for.
+The report is 17 pages and focuses on the foundations the brief asks for.
 
 | Section | Topic | Highlights |
 |---|---|---|
 | 1 | Problem and requirements | Requirements mapped to technical objectives, scope and assumptions |
-| 2 | Solution architecture | Component diagram; six microservices with triggers, inputs, outputs and coupling |
+| 2 | Solution architecture | Component diagram; six microservices with triggers, inputs, outputs, scaling signals and coupling |
 | 3 | Event-driven communication | Event flow, event catalogue, schema, reliable delivery and where the design is not event-driven |
 | 4 | Transaction flow and replay | End-to-end flow, compliance capture and isolated replay |
 | 5 | Frontend | React and Backend for Frontend, live updates, performance and security |
-| 6 | Technology stack | Choices with justifications and trade-offs |
+| 6 | Technology stack | Choices with justifications, trade-offs and a scaling approach for each |
 | 7 | Patterns | Service mesh, BFF, caching and event-driven patterns |
-| 8 | Scalability and resilience | Scaling, deployment, single points of failure, data loss and recovery |
-| 9 | Observability | Logs, metrics and traces, correlation, three key metrics, SLOs and alerting |
+| 8 | Scalability and resilience | Scaling of microservices, analytic workloads and event messaging; deployment, single points of failure, data loss and recovery; consumer groups, rebalancing, offset commits, and at-least-once with idempotency compared with exactly-once |
+| 9 | Observability | Logs, metrics and traces, correlation; three key metrics (latency, transaction throughput against the 1,000 TPS peak, system availability); detection error rates, diagnostic signals, SLOs and alerting |
 | 10 | Critical evaluation | Trade-offs and financial-services risks |
 | 11 | Real-world deployment | AWS adaptations and preparing for audit and end-of-financial-year peaks |
 
-It has 10 Mermaid diagrams, including the three required ones: the **solution architecture** (Figure 1), the **event flow** for every event type (Figure 2) and the **end-to-end transaction flow** (Figure 3).
+It has 11 Mermaid diagrams, including the three required ones: the **solution architecture** (Figure 1), the **event flow** for every event type (Figure 2) and the **end-to-end transaction flow** (Figure 3).
 
 ### The design in brief
 
