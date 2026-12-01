@@ -1,0 +1,15 @@
+# Used when coverage is run from the repository root
+# (e.g. `pytest --cov=.`): measure only Project 4's application code.
+[run]
+source = cd14602-project-starter/project/starter
+omit =
+    */tests/*
+    */venv/*
+    */.venv/*
+    cd14599-project-starter/*
+    cd14600-project-starter/*
+    3rd-project/*
+
+[report]
+show_missing = true
+fail_under = 80

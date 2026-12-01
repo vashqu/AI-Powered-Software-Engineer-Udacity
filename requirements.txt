@@ -1,0 +1,2 @@
+# Root install targets the latest project (Project 4: Flashcard Quizzer).
+-r cd14602-project-starter/project/starter/requirements.txt
